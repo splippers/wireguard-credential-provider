@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>WireGuard Credential Provider Recipe</title>
+<style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; line-height: 1.6; margin: 0; padding: 0; background: #f7f7f8; color: #222; }
+   .container { max-width: 900px; margin: 40px auto; background: #fff; padding: 32px; border-radius: 12px; box-shadow: 0 4px 20px rgba(0,0,0,0.08); }
+    h1, h2, h3 { color: #111; }
+    h1 { border-bottom: 3px solid #4c8dff; padding-bottom: 8px; }
+    h2 { margin-top: 40px; border-left: 4px solid #4c8dff; padding-left: 12px; }
+    code, pre { background: #1e1e1e; color: #d4d4d4; padding: 2px 6px; border-radius: 4px; font-family: Consolas, Monaco, monospace; }
+    pre { padding: 16px; overflow-x: auto; margin: 16px 0; }
+   .warning { background: #fff3cd; border: 1px solid #ffeeba; color: #856404; padding: 16px; border-radius: 8px; margin: 20px 0; }
+   .danger { background: #f8d7da; border: 1px solid #f5c6cb; color: #721c24; padding: 16px; border-radius: 8px; margin: 20px 0; }
+    table { width: 100%; border-collapse: collapse; margin: 20px 0; }
+    th, td { border: 1px solid #ddd; padding: 12px; text-align: left; }
+    th { background: #f2f2f2; }
+   .step { background: #f0f7ff; border-left: 4px solid #4c8dff; padding: 12px 16px; margin: 16px 0; }
+    kbd { background: #eee; border: 1px solid #b4b4b4; border-radius: 3px; padding: 2px 6px; font-size: 0.9em; }
+</style>
+</head>
+<body>
+<div class="container">
+    <h1>WireGuard Credential Provider for Windows Login</h1>
+    <p><strong>Goal:</strong> Show WireGuard tunnel status at the Windows 11 login screen, similar to DirectAccess. Optional "Reconnect" button.</p>
+
+    <div class="danger">
+        <strong>Important:</strong> This installs custom code that runs as SYSTEM at login. Test in a VM or spare laptop first. A broken provider can lock you out of Windows. Have a bootable USB ready to delete the DLL if needed.
+    </div>
+
+    <h2>1. Complete Tool List</h2>
+    <table>
+        <tr><th>Tool</th><th>Version</th><th>Purpose</th><th>Download</th></tr>
+        <tr><td>Visual Studio Community</td><td>2022+</td><td>C++ compiler + IDE</td><td>visualstudio.microsoft.com</td></tr>
+        <tr><td>Windows SDK</td><td>10.0.22621+</td><td>Windows headers: credentialprovider.h</td><td>Included with VS, check "Desktop development with C++"</td></tr>
+        <tr><td>WireGuard for Windows</td><td>0.5.3+</td><td>The tunnel service we’ll monitor</td><td>wireguard.com/install</td></tr>
+        <tr><td>Sysinternals DebugView</td><td>Latest</td><td>See OutputDebugString from login screen</td><td>docs.microsoft.com/sysinternals</td></tr>
+        <tr><td>UUIDGen</td><td>Built-in</td><td>Generate your own CLSID GUID</td><td>Run <code>uuidgen</code> in cmd</td></tr>
+    </table>
+
+    <h2>2. Prerequisites on Target Machine</h2>
+    <div class="step">
+        <strong>1. WireGuard must be running as a service</strong><br>
+        Install your tunnel once:<br>
+        <code>wireguard /installtunnelservice C:\path\to\yourdomain.conf</code><br>
+        Note the service name: <code>WireGuardTunnel$yourdomain</code>
+    </div>
+    <div class="step">
+        <strong>2. Machine must have network before login</strong><br>
+        Ethernet, or WiFi profile set to connect automatically for all users:<br>
+        <code>netsh wlan add profile filename="wifi.xml" connectiontype=global</code>
+    </div>
+
+    <h2>3. Recipe: Build the Credential Provider DLL</h2>
+
+    <h3>Step 1: Create Visual Studio Project</h3>
+    <ol>
+        <li>Open VS > Create New Project > "Dynamic-Link Library (DLL)" > C++</li>
+        <li>Name: <code>WireGuardProvider</code></li>
+        <li>Project > Properties > C/C++ > Precompiled Headers > Not Using</li>
+        <li>Linker > Input > Additional Dependencies > Add: <code>shlwapi.lib</code></li>
+    </ol>
+
+    <h3>Step 2: Add Code</h3>
+    <p>Replace <code>dllmain.cpp</code> with this. Change <code>TUNNEL_SERVICE_NAME</code> to match yours.</p>
+<pre>#include &lt;windows.h&gt;
+#include &lt;strsafe.h&gt;
+#include &lt;shlwapi.h&gt;
+#include &lt;credentialprovider.h&gt;
+#include &lt;winsvc.h&gt;
+
+#pragma comment(lib, "shlwapi.lib")
+
+#define TUNNEL_SERVICE_NAME L"WireGuardTunnel$yourdomain" // CHANGE THIS
+#define MAX_FIELDS 3
+
+// Generate your own with uuidgen.exe
+static const GUID CLSID_CWireGuardProvider =
+{ 0xA1B2C3D4, 0xE5F6, 0x47A8, { 0x9B, 0x0C, 0x1D, 0x2E, 0x3F, 0x4A, 0x5B, 0x6C } };
+
+enum SAMPLE_FIELD_ID {
+    SFI_LABEL,
+    SFI_STATUS,
+    SFI_COMMAND_LINK,
+};
+
+static const CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR s_rgCredProvFieldDescriptors[] = {
+    { SFI_LABEL, CPFT_LARGE_TEXT, L"WireGuard VPN", CPFG_CREDENTIAL_PROVIDER_LABEL },
+    { SFI_STATUS, CPFT_SMALL_TEXT, L"Status" },
+    { SFI_COMMAND_LINK, CPFT_COMMAND_LINK, L"Reconnect" },
+};
+
+class CWireGuardCredential : public ICredentialProviderCredential2 {
+public:
+    CWireGuardCredential() : _cRef(1) {}
+    // IUnknown
+    IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) {
+        if (riid == IID_IUnknown || riid == IID_ICredentialProviderCredential || riid == IID_ICredentialProviderCredential2) {
+            *ppv = static_cast&lt;IUnknown*&gt;(this); AddRef(); return S_OK;
+        }
+        *ppv = NULL; return E_NOINTERFACE;
+    }
+    IFACEMETHODIMP_(ULONG) AddRef() { return InterlockedIncrement(&_cRef); }
+    IFACEMETHODIMP_(ULONG) Release() {
+        LONG cRef = InterlockedDecrement(&_cRef);
+        if (!cRef) delete this; return cRef;
+    }
+
+    // ICredentialProviderCredential
+    IFACEMETHODIMP Advise(ICredentialProviderCredentialEvents* pcpce) { return S_OK; }
+    IFACEMETHODIMP UnAdvise() { return S_OK; }
+    IFACEMETHODIMP SetSelected(BOOL* pbAutoLogon) { *pbAutoLogon = FALSE; return S_OK; }
+    IFACEMETHODIMP SetDeselected() { return S_OK; }
+    IFACEMETHODIMP GetFieldState(DWORD dwFieldID, CREDENTIAL_PROVIDER_FIELD_STATE* pcpfs, CREDENTIAL_PROVIDER_FIELD_INTERACTIVE_STATE* pcpfis) {
+        if (dwFieldID == SFI_COMMAND_LINK) { *pcpfs = CPFS_DISPLAY_IN_SELECTED_TILE; *pcpfis = CPFIS_FOCUSED; }
+        else { *pcpfs = CPFS_DISPLAY_IN_BOTH; *pcpfis = CPFIS_NONE; }
+        return S_OK;
+    }
+    IFACEMETHODIMP GetStringValue(DWORD dwFieldID, PWSTR* ppwsz) {
+        if (dwFieldID == SFI_STATUS) {
+            BOOL running = IsTunnelRunning();
+            return SHStrDupW(running? L"Status: CONNECTED" : L"Status: DISCONNECTED", ppwsz);
+        }
+        return E_INVALIDARG;
+    }
+    IFACEMETHODIMP GetBitmapValue(DWORD dwFieldID, HBITMAP* phbmp) { *phbmp = NULL; return E_NOTIMPL; }
+    IFACEMETHODIMP GetCheckboxValue(DWORD dwFieldID, BOOL* pbChecked, PWSTR* ppwszLabel) { return E_NOTIMPL; }
+    IFACEMETHODIMP GetComboBoxValueCount(DWORD dwFieldID, DWORD* pcItems, DWORD* pdwSelectedItem) { return E_NOTIMPL; }
+    IFACEMETHODIMP GetComboBoxValueAt(DWORD dwFieldID, DWORD dwItem, PWSTR* ppwszItem) { return E_NOTIMPL; }
+    IFACEMETHODIMP GetSubmitButtonValue(DWORD dwFieldID, DWORD* pdwAdjacentTo) { return E_NOTIMPL; }
+    IFACEMETHODIMP SetStringValue(DWORD dwFieldID, PCWSTR pwz) { return E_NOTIMPL; }
+    IFACEMETHODIMP SetCheckboxValue(DWORD dwFieldID, BOOL bChecked) { return E_NOTIMPL; }
+    IFACEMETHODIMP SetComboBoxSelectedValue(DWORD dwFieldID, DWORD dwSelectedItem) { return E_NOTIMPL; }
+    IFACEMETHODIMP CommandLinkClicked(DWORD dwFieldID) {
+        if (dwFieldID == SFI_COMMAND_LINK) {
+            // Restart service
+            system("sc stop " TUNNEL_SERVICE_NAME " & sc start " TUNNEL_SERVICE_NAME);
+        }
+        return S_OK;
+    }
+    IFACEMETHODIMP GetSerialization(CREDENTIAL_PROVIDER_GET_SERIALIZATION_RESPONSE* pcpgsr, CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION* pcpcs, PWSTR* ppwszOptionalStatusText, CREDENTIAL_PROVIDER_STATUS_ICON* pcpsiOptionalStatusIcon) { *pcpgsr = CPGSR_NO_CREDENTIAL_NOT_FINISHED; return S_OK; }
+    IFACEMETHODIMP ReportResult(NTSTATUS ntsStatus, NTSTATUS ntsSubstatus, PWSTR* ppwszOptionalStatusText, CREDENTIAL_PROVIDER_STATUS_ICON* pcpsiOptionalStatusIcon) { return E_NOTIMPL; }
+
+private:
+    LONG _cRef;
+    BOOL IsTunnelRunning() {
+        SC_HANDLE scm = OpenSCManager(NULL, NULL, SC_MANAGER_CONNECT);
+        if (!scm) return FALSE;
+        SC_HANDLE svc = OpenService(scm, TUNNEL_SERVICE_NAME, SERVICE_QUERY_STATUS);
+        if (!svc) { CloseServiceHandle(scm); return FALSE; }
+        SERVICE_STATUS status;
+        BOOL running = FALSE;
+        if (QueryServiceStatus(svc, &status)) running = (status.dwCurrentState == SERVICE_RUNNING);
+        CloseServiceHandle(svc); CloseServiceHandle(scm);
+        return running;
+    }
+};
+
+class CWireGuardProvider : public ICredentialProvider {
+public:
+    CWireGuardProvider() : _cRef(1), _pCredential(NULL) {}
+    // IUnknown
+    IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) {
+        if (riid == IID_IUnknown || riid == IID_ICredentialProvider) {
+            *ppv = static_cast&lt;IUnknown*&gt;(this); AddRef(); return S_OK;
+        }
+        *ppv = NULL; return E_NOINTERFACE;
+    }
+    IFACEMETHODIMP_(ULONG) AddRef() { return InterlockedIncrement(&_cRef); }
+    IFACEMETHODIMP_(ULONG) Release() {
+        LONG cRef = InterlockedDecrement(&_cRef);
+        if (!cRef) delete this; return cRef;
+    }
+
+    // ICredentialProvider
+    IFACEMETHODIMP SetUsageScenario(CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus, DWORD dwFlags) { return S_OK; }
+    IFACEMETHODIMP SetSerialization(const CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION* pcpcs) { return E_NOTIMPL; }
+    IFACEMETHODIMP Advise(ICredentialProviderEvents* pcpe, UINT_PTR upAdviseContext) { return S_OK; }
+    IFACEMETHODIMP UnAdvise() { return S_OK; }
+    IFACEMETHODIMP GetFieldDescriptorCount(DWORD* pdwCount) { *pdwCount = ARRAYSIZE(s_rgCredProvFieldDescriptors); return S_OK; }
+    IFACEMETHODIMP GetFieldDescriptorAt(DWORD dwIndex, CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR** ppcpfd) {
+        if (dwIndex >= ARRAYSIZE(s_rgCredProvFieldDescriptors)) return E_INVALIDARG;
+        *ppcpfd = (CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR*)CoTaskMemAlloc(sizeof(CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR));
+        **ppcpfd = s_rgCredProvFieldDescriptors[dwIndex];
+        return S_OK;
+    }
+    IFACEMETHODIMP GetCredentialCount(DWORD* pdwCount, DWORD* pdwDefault, BOOL* pbAutoLogonWithDefault) {
+        *pdwCount = 1; *pdwDefault = CREDENTIAL_PROVIDER_NO_DEFAULT; *pbAutoLogonWithDefault = FALSE; return S_OK;
+    }
+    IFACEMETHODIMP GetCredentialAt(DWORD dwIndex, ICredentialProviderCredential** ppcpc) {
+        if (dwIndex!= 0 ||!ppcpc) return E_INVALIDARG;
+        if (!_pCredential) _pCredential = new CWireGuardCredential();
+        return _pCredential->QueryInterface(IID_ICredentialProviderCredential, (void**)ppcpc);
+    }
+
+private:
+    LONG _cRef;
+    CWireGuardCredential* _pCredential;
+};
+
+// DLL exports
+class CClassFactory : public IClassFactory {
+public:
+    IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) {
+        if (riid == IID_IUnknown || riid == IID_IClassFactory) {
+            *ppv = static_cast&lt;IUnknown*&gt;(this); AddRef(); return S_OK;
+        }
+        *ppv = NULL; return E_NOINTERFACE;
+    }
+    IFACEMETHODIMP_(ULONG) AddRef() { return 2; }
+    IFACEMETHODIMP_(ULONG) Release() { return 1; }
+    IFACEMETHODIMP CreateInstance(IUnknown* pUnkOuter, REFIID riid, void** ppv) {
+        if (pUnkOuter) return CLASS_E_NOAGGREGATION;
+        CWireGuardProvider* pProv = new CWireGuardProvider();
+        HRESULT hr = pProv->QueryInterface(riid, ppv);
+        pProv->Release(); return hr;
+    }
+    IFACEMETHODIMP LockServer(BOOL fLock) { return S_OK; }
+};
+
+CClassFactory g_ClassFactory;
+
+STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, void** ppv) {
+    if (rclsid == CLSID_CWireGuardProvider) return g_ClassFactory.QueryInterface(riid, ppv);
+    *ppv = NULL; return CLASS_E_CLASSNOTAVAILABLE;
+}
+STDAPI DllCanUnloadNow() { return S_FALSE; }
+</pre>
+
+    <h3>Step 3: Build and Register</h3>
+    <div class="step">
+        <strong>1. Build x64 Release</strong> in Visual Studio. Output: <code>WireGuardProvider.dll</code>
+    </div>
+    <div class="step">
+        <strong>2. Copy to System32</strong><br>
+        <code>copy WireGuardProvider.dll C:\Windows\System32\</code>
+    </div>
+    <div class="step">
+        <strong>3. Register the COM class</strong><br>
+        Run <code>uuidgen</code> to get your own GUID, replace both instances in the code and in this.reg file:
+<pre>Windows Registry Editor Version 5.00
+
+[HKEY_CLASSES_ROOT\CLSID\{A1B2C3D4-E5F6-47A8-9B0C-1D2E3F4A5B6C}]
+@="WireGuardCredentialProvider"
+
+[HKEY_CLASSES_ROOT\CLSID\{A1B2C3D4-E5F6-47A8-9B0C-1D2E3F4A5B6C}\InprocServer32]
+@="C:\\Windows\\System32\\WireGuardProvider.dll"
+"ThreadingModel"="Apartment"
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\{A1B2C3D4-E5F6-47A8-9B0C-1D2E3F4A5B6C}]
+@="WireGuardCredentialProvider"
+</pre>
+        Double-click the.reg file to import. Then: <code>regsvr32 C:\Windows\System32\WireGuardProvider.dll</code>
+    </div>
+
+    <h2>4. Test & Troubleshoot</h2>
+    <div class="step">
+        <strong>1. Lock screen:</strong> Press <kbd>Win + L</kbd>. You should see a new "WireGuard VPN" tile on the login screen showing CONNECTED/DISCONNECTED.
+    </div>
+    <div class="step">
+        <strong>2. If it doesn't show:</strong> Open Event Viewer > Applications and Services Logs > Microsoft > Windows > Authentication > User Interface > Operational. Look for errors loading your CLSID.
+    </div>
+    <div class="step">
+        <strong>3. To uninstall if locked out:</strong> Boot from Windows USB > Repair > Command Prompt ><br>
+        <code>del C:\Windows\System32\WireGuardProvider.dll</code><br>
+        <code>reg delete "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\{YOUR-GUID}" /f</code>
+    </div>
+
+    <div class="warning">
+        <strong>Limitations:</strong> This provider can't log you into Windows. It only displays status. You still type your domain credentials into the normal Windows tile. For true DirectAccess-style auto-login, you'd need to implement <code>ICredentialProviderCredential::GetSerialization</code> and handle Kerberos, which is far more complex.
+    </div>
+
+    <h2>5. Alternative: No-Code Approach</h2>
+    <p>If C++ is too heavy, use Windows Always On VPN Device Tunnel. It gives you native login screen status with no custom DLLs. Let me know if you want that GPO recipe instead.</p>
+</div>
+</body>
+</html>
